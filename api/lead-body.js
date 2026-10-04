@@ -29,6 +29,21 @@ function normalizePhone(phone) {
   return digits;
 }
 
+// Kiểm tra & chuẩn hoá số điện thoại di động Việt Nam (thêm 2026-10-04 để chặn khách gõ sai SĐT).
+// Trả về dạng 10 số bắt đầu bằng 0 (vd 0912345678) hoặc null nếu không hợp lệ.
+// Chấp nhận khoảng trắng, dấu chấm, gạch, ngoặc và đầu số +84 / 84. Chỉ nhận di động
+// (03x,05x,07x,08x,09x) vì tin xác nhận qua Zalo/SMS chỉ gửi được tới số di động.
+function normalizeVnPhone(raw) {
+  if (raw === undefined || raw === null) return null;
+  let d = String(raw).replace(/[\s.\-()]/g, '');
+  if (d.startsWith('+84')) d = '0' + d.slice(3);
+  else if (/^84\d{9}$/.test(d)) d = '0' + d.slice(2);
+  if (!/^0(3[2-9]|5[25689]|7[06-9]|8[1-9]|9\d)\d{7}$/.test(d)) return null;
+  if (/0{7}|1{7}|2{7}|3{7}|4{7}|5{7}|6{7}|7{7}|8{7}|9{7}/.test(d)) return null; // 7 chữ số giống nhau liên tiếp
+  if ('0123456789'.includes(d.slice(1)) || '9876543210'.includes(d.slice(1))) return null; // dãy tăng/giảm dần
+  return d;
+}
+
 // Gọi 1 API bên ngoài có giới hạn thời gian chờ riêng — tránh trường hợp Facebook
 // hoặc Pancake phản hồi chậm kéo dài làm cả hàm bị Vercel cắt ngang giữa chừng vì
 // vượt quá 10 giây (giới hạn cứng của gói Hobby, không cấu hình lại được).
@@ -156,7 +171,7 @@ module.exports = async (req, res) => {
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
     const {
       name,
-      phone,
+      phone: rawPhone,
       address,
       product,
       items, // [{ size, color, quantity }, ...] - "size" mang giá trị cân nặng, vd "8kg"
@@ -170,8 +185,17 @@ module.exports = async (req, res) => {
       fbc
     } = body || {};
 
-    if (!phone || !event_id) {
+    if (!rawPhone || !event_id) {
       res.status(400).json({ error: 'Thiếu phone hoặc event_id' });
+      return;
+    }
+
+    // Chặn SĐT sai định dạng ngay từ máy chủ (phòng khi ai đó bỏ qua kiểm tra ở trình duyệt).
+    // Số hợp lệ được chuẩn hoá về 10 số trước khi gửi sang Pancake và băm cho CAPI.
+    const phone = normalizeVnPhone(rawPhone);
+    if (!phone) {
+      console.warn('Từ chối đơn do SĐT không hợp lệ:', JSON.stringify(rawPhone));
+      res.status(400).json({ error: 'Số điện thoại không hợp lệ', code: 'invalid_phone' });
       return;
     }
 
