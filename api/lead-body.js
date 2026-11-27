@@ -60,10 +60,11 @@ async function fetchWithTimeout(url, options, timeoutMs) {
   }
 }
 
-// Bảng giá CHÍNH THỨC cho Body lông nhung (nhóm C1-C5), cập nhật 2026-09-19:
-// 1 bộ 169k + 20k ship = 189k | Combo 2 bộ 329k (miễn ship) | Combo 3 bộ 449k (miễn ship).
+// Bảng giá Body lông nhung (nhóm C1-C6), cập nhật 2026-11-27 cho khớp giá bot Messenger:
+// 1 bộ 149k + 20k ship = 169k | Combo 2 bộ 298k (miễn ship) | Combo 3 bộ 417k (miễn ship).
+// (Giá cũ 19/9: 189k / 329k / 449k.) Đổi giá thì sửa CẢ file này và body-long-nhung.html.
 // Tính giá ở SERVER (không tin giá gửi từ client) để tránh bị sửa giá qua DevTools.
-const PRICE_BY_QTY = { 1: 189000, 2: 329000, 3: 449000 };
+const PRICE_BY_QTY = { 1: 169000, 2: 298000, 3: 417000 };
 function getPriceForQuantity(quantity) {
   const qty = Number(quantity) || 1;
   return PRICE_BY_QTY[qty] || PRICE_BY_QTY[1];
@@ -74,7 +75,8 @@ function getPriceForQuantity(quantity) {
 // Địa chỉ khách nhập là text tự do (không có mã Tỉnh/Huyện/Xã của Pancake), nên đơn
 // tạo ra sẽ có cảnh báo "thiếu thông tin địa chỉ" — nhân viên chỉ cần xác nhận lại
 // địa chỉ với khách trước khi giao, giống cách vẫn làm khi chốt đơn qua Messenger.
-// Lỗi ở bước này KHÔNG làm hỏng phản hồi cho khách hàng trên landing page.
+// Trả về { ok, orderId }. Từ 2026-11-27: tạo đơn KHÔNG được thì báo lỗi cho trang (HTTP 502)
+// để khách gọi/nhắn Zalo xác nhận — trước đó khách vẫn thấy "thành công" và đơn có thể mất.
 //
 // "items" là danh sách bộ cụ thể khách đã chọn Size + Mẫu trên landing page, ví dụ:
 //   [{ size: 'Size 2 (7-9kg)', color: 'C1 - Khủng long xanh', quantity: 1 },
@@ -90,8 +92,8 @@ async function createPancakeOrder({ name, phone, address, product, items, quanti
   const warehouseId = process.env.PANCAKE_WAREHOUSE_ID;
 
   if (!apiKey || !shopId) {
-    // Chưa cấu hình Pancake -> bỏ qua, không coi là lỗi.
-    return;
+    console.error('Thiếu PANCAKE_API_KEY hoặc PANCAKE_SHOP_ID - không tạo được đơn (body lông nhung)');
+    return { ok: false };
   }
 
   try {
@@ -151,13 +153,15 @@ async function createPancakeOrder({ name, phone, address, product, items, quanti
       8000
     );
     const json = await res.json();
-    if (!res.ok) {
-      console.error('Lỗi tạo đơn Pancake (body lông nhung):', json);
-    } else {
-      console.log('Đã tạo đơn Pancake (body lông nhung), order id:', json?.data?.id);
+    if (!res.ok || json.success === false) {
+      console.error('Lỗi tạo đơn Pancake (body lông nhung):', res.status, JSON.stringify(json));
+      return { ok: false };
     }
+    console.log('Đã tạo đơn Pancake (body lông nhung), order id:', json?.data?.id);
+    return { ok: true, orderId: json?.data?.id };
   } catch (err) {
     console.error('Lỗi kết nối tới Pancake (body lông nhung, có thể do timeout 8s):', err);
+    return { ok: false };
   }
 }
 
@@ -265,7 +269,7 @@ module.exports = async (req, res) => {
     // 2 việc này độc lập nhau, chạy song song giảm gần một nửa thời gian chờ so với
     // chạy tuần tự, tránh bị Vercel cắt ngang do vượt quá 10 giây (giới hạn cứng gói
     // Hobby — đã từng xảy ra thật, xem Vercel Logs 2026-09-19, timeout cả 2 route).
-    const [fbJson] = await Promise.all([
+    const [fbJson, order] = await Promise.all([
       fetchWithTimeout(
         `https://graph.facebook.com/v21.0/${pixelId}/events?access_token=${accessToken}`,
         {
@@ -297,7 +301,13 @@ module.exports = async (req, res) => {
       createPancakeOrder({ name, phone, address, product, items: resolvedItems, quantity, note, price })
     ]);
 
-    res.status(200).json({ success: true, fb_response: fbJson });
+    if (!order.ok) {
+      console.error('ĐƠN CHƯA VÀO PANCAKE - liên hệ lại khách:', JSON.stringify({ name, phone, address, items: resolvedItems, quantity, price }));
+      res.status(502).json({ success: false, code: 'order_failed', fb_response: fbJson });
+      return;
+    }
+
+    res.status(200).json({ success: true, order_id: order.orderId, fb_response: fbJson });
   } catch (err) {
     console.error('Webhook error (body lông nhung):', err);
     res.status(500).json({ error: 'Internal error' });
